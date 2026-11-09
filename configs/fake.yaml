@@ -1,0 +1,53 @@
+baselines:
+  var_fit_windows: 1000
+  var_order: 10
+  var_ridge: 1.0
+download:
+  max_subjects: 20
+  release: R1
+  task: RestingState
+model:
+  conv_layers: 2
+  conv_stride: 2
+  dropout: 0.1
+  feat: 32
+  gru_hidden: 64
+  kernel: 7
+  residual: false
+  spatial: none
+paths:
+  bids_root: data_fake/bids
+  prep_npy: data_fake/prep_npy
+  prep_root: data_fake/prep
+  runs_root: runs_fake
+preprocess:
+  bad_channel_z: 5.0
+  conditions:
+  - eyes_closed
+  - eyes_open
+  h_freq: 45.0
+  l_freq: 1.0
+  notch: 60.0
+  reference: average
+  sfreq: 250
+  skip_after_instruction: 2.0
+split:
+  seed: 42
+  test_frac: 0.15
+  val_frac: 0.15
+train:
+  amp: true
+  batch_size: 64
+  lr: 0.003
+  max_epochs: 50
+  max_train_windows: 1200
+  num_workers: 2
+  patience: 7
+  seed: 0
+  weight_decay: 0.0001
+windows:
+  future_sec: 0.1
+  normalize: subject_channel
+  past_sec: 1.0
+  reject_z: 8.0
+  stride_sec: 0.5

@@ -1,0 +1,56 @@
+paths:
+  bids_root: data/bids
+  prep_root: data/prep
+  runs_root: runs_full
+  prep_npy: data/prep_npy
+download:
+  release: R1
+  max_subjects: null
+  task: RestingState
+preprocess:
+  l_freq: 1.0
+  h_freq: 45.0
+  notch: 60.0
+  sfreq: 250
+  reference: average
+  conditions:
+  - eyes_closed
+  - eyes_open
+  skip_after_instruction: 2.0
+  bad_channel_z: 5.0
+windows:
+  past_sec: 1.0
+  future_sec: 0.1
+  stride_sec: 0.5
+  normalize: subject_channel
+  reject_z: 8.0
+  lazy: true
+split:
+  val_frac: 0.15
+  test_frac: 0.15
+  seed: 42
+  max_bad_channels: 20
+  subjects_file: data_lists/cohort_full_1691.csv
+model:
+  feat: 32
+  conv_layers: 2
+  conv_stride: 2
+  kernel: 7
+  gru_hidden: 64
+  spatial: none
+  dropout: 0.1
+  residual: false
+train:
+  batch_size: 64
+  lr: 0.001
+  weight_decay: 0.0001
+  max_epochs: 50
+  patience: 7
+  num_workers: 2
+  amp: true
+  max_train_windows: null
+  seed: 0
+baselines:
+  var_order: 10
+  var_ridge: 1.0
+  var_fit_windows: 5000

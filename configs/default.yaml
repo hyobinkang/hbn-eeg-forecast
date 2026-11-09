@@ -1,0 +1,68 @@
+# ===== 경로 =====
+paths:
+  bids_root: data/bids            # 다운로드한 원본 (BIDS 구조)
+  prep_root: data/prep            # 전처리 결과 (사람당 .npz 1개)
+  runs_root: runs                 # 학습 결과 (체크포인트, 점수)
+
+# ===== 다운로드 =====
+download:
+  release: R1                     # R1~R11 (R1 = OpenNeuro ds005505)
+  max_subjects: 20                # 처음엔 작게. null이면 전부
+  task: RestingState
+
+# ===== 전처리 =====
+preprocess:
+  l_freq: 1.0                     # 고역통과 (느린 드리프트 제거)
+  h_freq: 45.0                    # 저역통과 (근육 잡음·전원 잡음 위쪽 제거)
+  notch: 60.0                     # 미국 전원 주파수 (HBN은 미국 수집)
+  sfreq: 250                      # 500Hz → 250Hz로 다운샘플
+  reference: average              # Cz 기준 → 평균 기준
+  conditions: [eyes_closed, eyes_open]   # 쓸 구간
+  skip_after_instruction: 2.0     # 지시 음성 직후 N초는 버림 (눈 움직임·전환 구간)
+  bad_channel_z: 5.0              # 분산이 이 z값을 넘는 채널은 불량으로 보고 보간
+  # Cz는 녹화 기준 전극이라 값이 0이지만 지우지 않음: 평균 기준으로 바꿀 때 포함해야 정확함
+
+# ===== 창 자르기 =====
+windows:
+  past_sec: 1.0                   # 입력: 과거 1초
+  future_sec: 0.1                 # 출력: 미래 0.1초
+  stride_sec: 0.5                 # 창 이동 간격
+  normalize: subject_channel      # 사람·채널별 z-score
+  reject_z: 8.0                   # 창 안에 |z| > 8 인 값이 있으면 그 창은 버림 (큰 잡음)
+
+# ===== 사람 단위 분할 =====
+split:
+  val_frac: 0.15
+  test_frac: 0.15
+  seed: 42
+  max_bad_channels: 20            # 불량 채널이 이보다 많은 사람은 품질 문제로 제외
+  subjects_file: null             # 팀 코호트 CSV (participant_id 열). null이면 전처리된 전원 사용
+
+# ===== 모델 =====
+model:
+  feat: 32                        # 노드(채널)당 특징 차원
+  conv_layers: 2                  # Temporal Encoder의 1D conv 층 수
+  conv_stride: 2                  # 층마다 시간 길이를 1/2로
+  kernel: 7
+  gru_hidden: 64
+  spatial: none                   # none | learned   (팀원: gcn 추가 예정)
+  dropout: 0.1
+  residual: false                 # true면 "지금 값 + 변화량"을 예측. 진동 신호라 false가 조금 나았음
+
+# ===== 학습 =====
+train:
+  batch_size: 64
+  lr: 1.0e-3
+  weight_decay: 1.0e-4
+  max_epochs: 50
+  patience: 7                     # 평가 점수가 N epoch 동안 안 좋아지면 중단
+  num_workers: 2
+  amp: true                       # GPU에서 혼합정밀도
+  max_train_windows: null         # 빠른 테스트용 (예: 20000)
+  seed: 0
+
+# ===== Baseline =====
+baselines:
+  var_order: 10                   # VAR: 과거 10칸으로 다음 1칸 예측
+  var_ridge: 1.0
+  var_fit_windows: 5000
