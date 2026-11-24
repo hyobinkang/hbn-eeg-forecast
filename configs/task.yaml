@@ -23,7 +23,7 @@ preprocess:                          # full.yaml과 동일
 
 task_epochs:
   event_column: value                # events.tsv에서 이벤트 이름이 든 열
-  event_values: []                   # ★ 비워두고 --list-events로 이름 확인 후 채울 것 (예: [stimulus_onset])
+  event_values: [stim_ON]                   # ★ 비워두고 --list-events로 이름 확인 후 채울 것 (예: [stimulus_onset])
   tmin: -0.2                         # 자극 전 0.2초 (기준선·첫 40ms 입력용 여유)
   tmax: 0.5                          # 자극 후 0.5초 (예측 대상 300ms + 여유)
 
