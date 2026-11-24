@@ -1,0 +1,32 @@
+# 과제 EEG(자극 직후 예측용) 다운로드·에포크 추출 설정.
+# 휴지기 설정(full.yaml)과 전처리 값은 동일하게 맞춤 — 휴지기로 학습한 모델을 그대로 적용하기 위해.
+
+paths:
+  bids_root: data/bids_task          # 휴지기 원본과 섞이지 않게 별도 폴더
+  prep_root: data/prep               # (사용 안 함, config 로더 호환용)
+  runs_root: runs_task
+  task_epochs_root: data/task_epochs # 사람당 .npz 1개 (에포크만, 작음)
+
+download:
+  task: surroundSupp                 # ★ 서버에서 participants.tsv 열 이름으로 정확한 표기 확인
+  runs: [1, 2]                       # surroundSupp는 run 2개. 파일명 _run-1_eeg.set
+  release: R1
+  max_subjects: null
+
+preprocess:                          # full.yaml과 동일
+  l_freq: 1.0
+  h_freq: 45.0
+  notch: 60.0
+  sfreq: 250
+  reference: average
+  bad_channel_z: 5.0
+
+task_epochs:
+  event_column: value                # events.tsv에서 이벤트 이름이 든 열
+  event_values: []                   # ★ 비워두고 --list-events로 이름 확인 후 채울 것 (예: [stimulus_onset])
+  tmin: -0.2                         # 자극 전 0.2초 (기준선·첫 40ms 입력용 여유)
+  tmax: 0.5                          # 자극 후 0.5초 (예측 대상 300ms + 여유)
+
+split:
+  seed: 42
+  subjects_file: data_lists/test_248.csv

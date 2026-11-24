@@ -1,4 +1,4 @@
-"""HBN-EEG RestingState 다운로드 (여러 명 동시에).
+"""HBN-EEG 다운로드 (여러 명 동시에). RestingState 외 과제(surroundSupp 등)도 같은 스크립트.
 
 - 메타데이터(participants.tsv, events/channels/json)는 OpenNeuro의 GitHub 미러에서
 - 신호 파일(.set)은 OpenNeuro 공개 S3 버킷에서 (AWS 계정 필요 없음)
@@ -6,7 +6,10 @@
 사용:
     python scripts/download_hbn.py --config configs/default.yaml --release R1 --max-subjects 20
     python scripts/download_hbn.py --ids data_lists/cohort_tune_300.csv --workers 6   # ID 목록으로 받기
+    python scripts/download_hbn.py --config configs/task.yaml --ids data_lists/test_248.csv   # 과제 EEG (run 여러 개)
 
+과제에 run이 여러 개면 config의 download.runs: [1, 2] 처럼 적는다 (파일명 _run-1_eeg.set).
+runs가 없거나 null이면 RestingState처럼 run 없는 파일명.
 중간에 끊겨도 같은 명령을 다시 치면 다 받은 사람은 건너뜀.
 """
 import argparse
@@ -61,15 +64,20 @@ def download(url, dest: Path):
     return size
 
 
-def one_subject(root, ds, sub, task):
-    base = f"{sub}/eeg/{sub}_task-{task}"
-    for suffix in ["_events.tsv", "_channels.tsv", "_eeg.json"]:
-        p = root / f"{base}{suffix}"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(fetch_text(GITHUB_RAW.format(ds=ds, path=base + suffix)))
+def one_subject(root, ds, sub, task, runs=None):
+    """한 사람의 과제 파일 받기. runs=[1,2]면 _run-1, _run-2 각각. 합계 바이트와 걸린 시간 반환."""
     t0 = time.time()
-    n = download(S3.format(ds=ds, path=base + "_eeg.set"), root / f"{base}_eeg.set")
-    return n, time.time() - t0
+    total = 0
+    for run in (runs or [None]):
+        base = f"{sub}/eeg/{sub}_task-{task}" + (f"_run-{run}" if run is not None else "")
+        for suffix in ["_events.tsv", "_channels.tsv", "_eeg.json"]:
+            p = root / f"{base}{suffix}"
+            if p.exists():
+                continue
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(fetch_text(GITHUB_RAW.format(ds=ds, path=base + suffix)))
+        total += download(S3.format(ds=ds, path=base + "_eeg.set"), root / f"{base}_eeg.set")
+    return total, time.time() - t0
 
 
 def progress(stop, t_start):
@@ -90,6 +98,7 @@ def main():
 
     cfg = load_config(args.config)
     task = cfg["download"]["task"]
+    runs = cfg["download"].get("runs") or None
     bids = Path(cfg["paths"]["bids_root"])
 
     # 받을 (사람, 데이터셋) 목록 만들기
@@ -120,7 +129,8 @@ def main():
         if max_n:
             subs = subs[:max_n]
         jobs = [(s, ds) for s in subs]
-    print(f"{len(jobs)}명을 동시에 {args.workers}명씩 받습니다. (30초마다 진행 상황 표시)", flush=True)
+    print(f"과제 {task}" + (f" run {runs}" if runs else "") +
+          f": {len(jobs)}명을 동시에 {args.workers}명씩 받습니다. (30초마다 진행 상황 표시)", flush=True)
 
     # 2) 사람별 파일 (여러 명 동시에)
     t_start = time.time()
@@ -128,7 +138,7 @@ def main():
     threading.Thread(target=progress, args=(stop, t_start), daemon=True).start()
     ok, fail, done = 0, [], 0
     with ThreadPoolExecutor(args.workers) as ex:
-        futs = {ex.submit(one_subject, bids / d, d, s, task): s for s, d in jobs}
+        futs = {ex.submit(one_subject, bids / d, d, s, task, runs): s for s, d in jobs}
         for fut in as_completed(futs):
             sub = futs[fut]
             done += 1
