@@ -1,0 +1,271 @@
+"""과제(surroundSupp) 자극 직후 예측 — 기준선 평가.
+
+질문: 자극 시작 직후 처음 40 ms(10샘플)만 보고, 그 뒤 300 ms(75샘플)를 얼마나 맞출 수 있나?
+
+기준선 (사람별로 따로 계산, 마지막에 사람 평균)
+- zero         : 미래 = 0 (z-score 단위의 '평균')
+- persistence  : 미래 = 마지막 값 그대로
+- erp_loo      : 같은 사람의 다른 에포크 평균(leave-one-out). 자극 고정 신호라면 이게 꽤 강함.
+                 → 신경망이 이것도 못 이기면 "그 사람의 평균 반응"을 외운 것과 다를 바 없음
+- var{p}_{N}s  : 그 사람 휴지기 변환본(z-score)에서 N초(5/10/60)로 맞춘 VAR(p). 사람별 구조 템플릿 실험.
+
+입력 형식
+- 과제 에포크 : data/task_epochs/{sub}.npz  (src.task_epochs 출력, µV, ch_mean/ch_std 포함)
+- 휴지기      : data/prep_npy/{sub}.npy + {sub}.meta.npz  (scripts/convert_prep.py 출력)
+
+사용:
+    python -m src.task_baselines --config configs/task.yaml
+    python -m src.task_baselines --config configs/task.yaml --fit-sec 5 10 60 --limit 20   # 빠른 확인
+결과: runs_task/baselines/metrics.json, per_subject.csv
+"""
+import argparse
+import csv
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+
+from src.config import load_config
+
+
+# ---------------------------------------------------------------- 에포크 읽기
+EPOCH_KEYS = ("epochs", "data", "X")
+
+
+def load_epochs(path, norm="task"):
+    """에포크 npz → (n_ep, T, C) z-score 배열, sfreq, times(초), ch_names.
+
+    키 이름이 task_epochs.py와 다르면 여기만 고치면 됨.
+    norm: 'task' = 파일 안의 ch_mean/ch_std(과제 데이터 통계)로 z-score
+          'none' = 그대로(µV). 휴지기 통계로 맞추려면 --norm prep (아래 main 참고)
+    """
+    d = np.load(path, allow_pickle=True)
+    key = next((k for k in EPOCH_KEYS if k in d.files), None)
+    if key is None:
+        raise KeyError(f"{path.name}: 에포크 배열 키를 못 찾음. 있는 키: {d.files}")
+    x = d[key].astype(np.float32)
+    sfreq = float(d["sfreq"])
+    ch_names = [str(c) for c in d["ch_names"]]
+    C = len(ch_names)
+    if x.ndim != 3:
+        raise ValueError(f"{path.name}: 에포크 배열이 3차원이 아님 {x.shape}")
+    if x.shape[1] == C and x.shape[2] != C:      # MNE 관례 (n_ep, C, T) → (n_ep, T, C)
+        x = x.transpose(0, 2, 1)
+    elif x.shape[2] != C:
+        raise ValueError(f"{path.name}: 채널 축을 못 찾음 {x.shape}, C={C}")
+    T = x.shape[1]
+    if "times" in d.files:
+        times = d["times"].astype(np.float64)
+    else:
+        tmin = float(d["tmin"]) if "tmin" in d.files else -0.2
+        times = tmin + np.arange(T) / sfreq
+    return x, sfreq, times, ch_names, d
+
+
+def zscore(x, mu, sd):
+    return (x - mu[None, None, :]) / (sd[None, None, :] + 1e-6)
+
+
+# ---------------------------------------------------------------- VAR (numpy, 사람별)
+class SubjectVAR:
+    """휴지기 z-score 신호(시간, 채널)의 앞 N초로 VAR(p) ridge 추정. src.baselines.VAR과 같은 수식."""
+
+    def __init__(self, order=10, ridge=1.0):
+        self.p, self.ridge, self.A = order, ridge, None
+
+    def fit(self, segments, n_samples):
+        """segments: [(T_i, C) 배열,...] 구간 경계를 넘지 않게 각 구간 안에서 (과거 p → 다음 1) 쌍 수집."""
+        C = segments[0].shape[1]
+        D = self.p * C + 1
+        XtX = np.zeros((D, D), np.float64)
+        XtY = np.zeros((D, C), np.float64)
+        used = 0
+        for s in segments:
+            if used >= n_samples:
+                break
+            s = s[: n_samples - used + self.p].astype(np.float64)     # 이 구간에서 쓸 만큼만
+            if len(s) <= self.p:
+                continue
+            ts = np.arange(self.p, len(s))
+            lags = np.stack([s[ts - k] for k in range(1, self.p + 1)], axis=1)   # (n, p, C), 최근 lag 먼저
+            feat = np.concatenate([lags.reshape(len(ts), -1), np.ones((len(ts), 1))], axis=1)
+            XtX += feat.T @ feat
+            XtY += feat.T @ s[ts]
+            used += len(ts)
+        if used == 0:
+            raise ValueError("VAR 적합용 표본이 없음")
+        XtX += self.ridge * np.eye(D)
+        self.A = np.linalg.solve(XtX, XtY).astype(np.float32)       # (D, C)
+        self.n_fit = used
+        return self
+
+    def predict(self, x, horizon):
+        """x: (B, L, C), L >= p → (B, horizon, C)"""
+        B = x.shape[0]
+        hist = x[:, -self.p:, :].astype(np.float32)
+        outs = []
+        for _ in range(horizon):
+            feat = np.concatenate([hist[:, ::-1, :].reshape(B, -1), np.ones((B, 1), np.float32)], axis=1)
+            nxt = feat @ self.A
+            outs.append(nxt)
+            hist = np.concatenate([hist[:, 1:], nxt[:, None]], axis=1)
+        return np.stack(outs, axis=1)
+
+
+def resting_segments(prep_npy_root, sub):
+    """convert_prep 결과에서 사용 구간들을 (T_i, C) float32 리스트로. 없으면 None."""
+    npy, meta = Path(prep_npy_root) / f"{sub}.npy", Path(prep_npy_root) / f"{sub}.meta.npz"
+    if not (npy.exists() and meta.exists()):
+        return None, None
+    m = np.load(meta)
+    z = np.load(npy, mmap_mode="r")
+    segs = [np.asarray(z[int(s):int(e)], dtype=np.float32) for s, e in zip(m["seg_start"], m["seg_end"])]
+    return segs, [str(c) for c in m["ch_names"]]
+
+
+# ---------------------------------------------------------------- 지표
+def scores(pred, y):
+    """pred, y: (n_ep, H, C). 사람 단위 R²(전체 분산 대비), MSE, 칸별 MSE·R², 시공간 상관."""
+    err = (pred - y) ** 2
+    mse = float(err.mean())
+    var = float(y.var())                                   # 0 예측의 MSE와 거의 같음 (평균≈0)
+    r2 = 1.0 - mse / max(var, 1e-12)
+    mse_step = err.mean((0, 2))                            # (H,)
+    var_step = y.var((0, 2)) + 1e-12
+    r2_step = 1.0 - mse_step / var_step
+    # 시공간 상관: 에포크마다 (H×C)를 펼쳐 피어슨 상관, 에포크 평균
+    p = pred.reshape(len(pred), -1) - pred.reshape(len(pred), -1).mean(1, keepdims=True)
+    t = y.reshape(len(y), -1) - y.reshape(len(y), -1).mean(1, keepdims=True)
+    corr = (p * t).sum(1) / (np.sqrt((p ** 2).sum(1) * (t ** 2).sum(1)) + 1e-12)
+    return {"r2": r2, "mse": mse, "corr": float(corr.mean()),
+            "mse_per_step": mse_step.round(5).tolist(), "r2_per_step": r2_step.round(4).tolist()}
+
+
+# ---------------------------------------------------------------- 메인
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default="configs/task.yaml")
+    ap.add_argument("--context-ms", type=float, default=40.0, help="자극 시작 후 입력 길이 (ms)")
+    ap.add_argument("--horizon-ms", type=float, default=300.0, help="예측 길이 (ms)")
+    ap.add_argument("--fit-sec", type=float, nargs="+", default=[5, 10, 60], help="VAR 적합용 휴지기 길이(초)")
+    ap.add_argument("--var-order", type=int, default=None, help="기본: config baselines.var_order (10)")
+    ap.add_argument("--norm", choices=["task", "none"], default="task",
+                    help="task: 에포크 파일의 ch_mean/ch_std로 z-score (기본)")
+    ap.add_argument("--limit", type=int, help="앞 N명만 (빠른 확인)")
+    ap.add_argument("--out", default="runs_task/baselines")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    ep_root = Path(cfg["paths"].get("task_epochs_root", "data/task_epochs"))
+    prep_npy = Path(cfg["paths"].get("prep_npy", "data/prep_npy"))
+    order = args.var_order or cfg.get("baselines", {}).get("var_order", 10)
+    ridge = cfg.get("baselines", {}).get("var_ridge", 1.0)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+
+    files = sorted(ep_root.glob("sub-*.npz"))
+    if args.limit:
+        files = files[: args.limit]
+    if not files:
+        raise SystemExit(f"{ep_root} 에 에포크 npz가 없음")
+    print(f"에포크 파일 {len(files)}개, VAR(p={order}, ridge={ridge}), 적합 길이 {args.fit_sec}초", flush=True)
+
+    per_sub, skipped = [], []
+    names = ["zero", "persistence", "erp_loo"] + [f"var{order}_{int(s)}s" for s in args.fit_sec]
+    t0 = time.time()
+    for i, f in enumerate(files):
+        sub = f.stem
+        try:
+            x, sfreq, times, ch, d = load_epochs(f)
+        except Exception as e:
+            skipped.append(f"{sub}: {e}")
+            continue
+        if args.norm == "task":
+            if "ch_mean" in d.files and "ch_std" in d.files:
+                x = zscore(x, d["ch_mean"].astype(np.float32), d["ch_std"].astype(np.float32))
+            else:
+                mu = x.mean((0, 1)); sd = x.std((0, 1))        # 파일에 없으면 에포크 전체로 계산
+                x = zscore(x, mu, sd)
+        t_on = int(np.argmin(np.abs(times)))                    # 자극 시작(0초) 인덱스
+        L = int(round(args.context_ms / 1000 * sfreq))
+        H = int(round(args.horizon_ms / 1000 * sfreq))
+        if t_on + L + H > x.shape[1]:
+            skipped.append(f"{sub}: 에포크 길이 부족 (T={x.shape[1]}, 필요 {t_on + L + H})")
+            continue
+        ctx = x[:, t_on:t_on + L, :]                            # (n_ep, L, C)
+        y = x[:, t_on + L:t_on + L + H, :]                      # (n_ep, H, C)
+        n_ep = len(x)
+
+        row = {"subject": sub, "n_epochs": n_ep}
+        preds = {
+            "zero": np.zeros_like(y),
+            "persistence": np.repeat(ctx[:, -1:, :], H, axis=1),
+        }
+        # ERP leave-one-out: (전체 합 - 자기 자신) / (n-1)
+        tot = y.sum(0, keepdims=True)
+        preds["erp_loo"] = (tot - y) / max(n_ep - 1, 1)
+
+        segs, rch = resting_segments(prep_npy, sub)
+        if segs is None:
+            row["var_note"] = "휴지기 변환본 없음"
+        elif rch != ch:
+            row["var_note"] = "채널 순서 불일치"
+        else:
+            if L < order:
+                row["var_note"] = f"입력 {L}칸 < VAR 차수 {order}: 차수를 {L}로 낮춤"
+            for s in args.fit_sec:
+                var = SubjectVAR(order=min(order, L), ridge=ridge).fit(segs, int(s * sfreq))
+                preds[f"var{order}_{int(s)}s"] = var.predict(ctx, H)
+
+        for name, p in preds.items():
+            sc = scores(p, y)
+            row[f"{name}_r2"] = sc["r2"]
+            row[f"{name}_mse"] = sc["mse"]
+            row[f"{name}_corr"] = sc["corr"]
+            row[f"{name}_steps"] = sc
+        per_sub.append(row)
+        if (i + 1) % 10 == 0 or i == len(files) - 1:
+            print(f"  {i + 1}/{len(files)}  ({time.time() - t0:.0f}s)", flush=True)
+
+    if not per_sub:
+        raise SystemExit("평가된 사람이 없음: " + "; ".join(skipped[:5]))
+
+    # ---- 집계: 사람 평균(±표준편차), 칸별 평균
+    summary = {"n_subjects": len(per_sub), "n_epochs_total": int(sum(r["n_epochs"] for r in per_sub)),
+               "context_ms": args.context_ms, "horizon_ms": args.horizon_ms, "var_order": order,
+               "fit_sec": args.fit_sec, "norm": args.norm, "baselines": {}}
+    for name in names:
+        rows = [r for r in per_sub if f"{name}_r2" in r]
+        if not rows:
+            continue
+        r2 = np.array([r[f"{name}_r2"] for r in rows])
+        mse = np.array([r[f"{name}_mse"] for r in rows])
+        corr = np.array([r[f"{name}_corr"] for r in rows])
+        steps = np.array([r[f"{name}_steps"]["r2_per_step"] for r in rows]).mean(0)
+        summary["baselines"][name] = {
+            "n": len(rows), "r2_mean": float(r2.mean()), "r2_std": float(r2.std()),
+            "r2_median": float(np.median(r2)), "mse_mean": float(mse.mean()),
+            "corr_mean": float(corr.mean()), "r2_per_step_mean": steps.round(4).tolist()}
+    summary["skipped"] = skipped
+    (out / "metrics.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False))
+
+    keys = ["subject", "n_epochs", "var_note"] + [f"{n}_{m}" for n in names for m in ("r2", "mse", "corr")]
+    with open(out / "per_subject.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=keys, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(per_sub)
+
+    print(f"\n[task baselines] {len(per_sub)}명, 입력 {args.context_ms:.0f}ms → 예측 {args.horizon_ms:.0f}ms"
+          f"  (R²: 1=완벽, 0=0예측과 같음, 음수=0예측보다 나쁨)")
+    print(f"{'baseline':<16}{'R² mean':>9}{'±sd':>8}{'median':>9}{'MSE':>8}{'corr':>7}{'n':>5}")
+    for name, s in summary["baselines"].items():
+        print(f"{name:<16}{s['r2_mean']:>9.3f}{s['r2_std']:>8.3f}{s['r2_median']:>9.3f}"
+              f"{s['mse_mean']:>8.3f}{s['corr_mean']:>7.3f}{s['n']:>5}")
+    if skipped:
+        print(f"건너뜀 {len(skipped)}명 (metrics.json의 skipped 참고)")
+    print(f"→ {out}/metrics.json, per_subject.csv")
+
+
+if __name__ == "__main__":
+    main()
