@@ -176,6 +176,7 @@ def main():
     t0 = time.time()
     for i, f in enumerate(files):
         sub = f.stem
+        ts = time.time()
         try:
             x, sfreq, times, ch, d = load_epochs(f)
         except Exception as e:
@@ -225,8 +226,8 @@ def main():
             row[f"{name}_corr"] = sc["corr"]
             row[f"{name}_steps"] = sc
         per_sub.append(row)
-        if (i + 1) % 10 == 0 or i == len(files) - 1:
-            print(f"  {i + 1}/{len(files)}  ({time.time() - t0:.0f}s)", flush=True)
+        print(f"  {i + 1}/{len(files)} {sub}  에포크 {n_ep}, {time.time() - ts:.1f}s"
+              f" (누적 {time.time() - t0:.0f}s){'  ' + row['var_note'] if 'var_note' in row else ''}", flush=True)
 
     if not per_sub:
         raise SystemExit("평가된 사람이 없음: " + "; ".join(skipped[:5]))
