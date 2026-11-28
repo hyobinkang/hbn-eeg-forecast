@@ -70,7 +70,7 @@ def zscore(x, mu, sd):
 
 
 # ---------------------------------------------------------------- 사람별 선형 모델 (numpy)
-RIDGES = (1e-3, 1e-2, 1e-1, 1.0)      # 상대 ridge 후보: lam = r × (XtX 대각 평균)
+RIDGES = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)      # 상대 ridge 후보: lam = r × (XtX 대각 평균)
 
 
 def take_chunks(segments, n_samples):
@@ -233,6 +233,8 @@ def main():
     ap.add_argument("--norm", choices=["task", "none"], default="task",
                     help="task: 에포크 파일의 ch_mean/ch_std로 z-score (기본)")
     ap.add_argument("--limit", type=int, help="앞 N명만 (빠른 확인)")
+    ap.add_argument("--reject-z", type=float, default=8.0,
+                    help="입력+정답 구간에 |z|가 이 값을 넘는 에포크는 잡음으로 보고 제외 (휴지기 창과 같은 8). 0이면 끄기")
     ap.add_argument("--out", default="runs_task/baselines")
     args = ap.parse_args()
 
@@ -274,11 +276,18 @@ def main():
         if t_on + L + H > x.shape[1]:
             skipped.append(f"{sub}: 에포크 길이 부족 (T={x.shape[1]}, 필요 {t_on + L + H})")
             continue
+        n_all = len(x)
+        if args.reject_z > 0:
+            keep = np.abs(x[:, t_on:t_on + L + H, :]).max((1, 2)) <= args.reject_z
+            x = x[keep]
+            if len(x) < 2:
+                skipped.append(f"{sub}: 잡음 제외 후 에포크 {len(x)}개")
+                continue
         ctx = x[:, t_on:t_on + L, :]                            # (n_ep, L, C)
         y = x[:, t_on + L:t_on + L + H, :]                      # (n_ep, H, C)
         n_ep = len(x)
 
-        row = {"subject": sub, "n_epochs": n_ep}
+        row = {"subject": sub, "n_epochs": n_ep, "n_rejected": n_all - n_ep}
         preds = {
             "zero": np.zeros_like(y),
             "persistence": np.repeat(ctx[:, -1:, :], H, axis=1),
@@ -315,7 +324,7 @@ def main():
             row[f"{name}_div"] = float((np.abs(p).max((1, 2)) > 10).mean())       # 발산한 에포크 비율 (|z|>10)
             row[f"{name}_steps"] = sc
         per_sub.append(row)
-        print(f"  {i + 1}/{len(files)} {sub}  에포크 {n_ep}, {time.time() - ts:.1f}s"
+        print(f"  {i + 1}/{len(files)} {sub}  에포크 {n_ep} (제외 {n_all - n_ep}), {time.time() - ts:.1f}s"
               f" (누적 {time.time() - t0:.0f}s){'  ' + row['var_note'] if 'var_note' in row else ''}", flush=True)
 
     if not per_sub:
@@ -323,6 +332,7 @@ def main():
 
     # ---- 집계: 사람 평균(±표준편차), 칸별 평균
     summary = {"n_subjects": len(per_sub), "n_epochs_total": int(sum(r["n_epochs"] for r in per_sub)),
+               "n_rejected_total": int(sum(r["n_rejected"] for r in per_sub)), "reject_z": args.reject_z,
                "context_ms": args.context_ms, "horizon_ms": args.horizon_ms, "var_order": order,
                "fit_sec": args.fit_sec, "norm": args.norm, "baselines": {}}
     for name in names:
@@ -346,7 +356,7 @@ def main():
     summary["skipped"] = skipped
     (out / "metrics.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False))
 
-    keys = ["subject", "n_epochs", "var_note"] + [f"{n}_{m}" for n in names for m in ("r2", "r2_early", "mse", "corr", "div", "ridge")]
+    keys = ["subject", "n_epochs", "n_rejected", "var_note"] + [f"{n}_{m}" for n in names for m in ("r2", "r2_early", "mse", "corr", "div", "ridge")]
     with open(out / "per_subject.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=keys, extrasaction="ignore")
         w.writeheader()
@@ -360,6 +370,8 @@ def main():
         rd = f"{s['ridge_median']:g}" if s["ridge_median"] is not None else "-"
         print(f"{name:<14}{s['r2_mean']:>9.3f}{s['r2_std']:>8.3f}{s['r2_median']:>9.3f}{s['r2_early_mean']:>9.3f}"
               f"{s['corr_mean']:>7.3f}{s['diverged_frac']:>8.2f}{s['frac_subjects_beating_zero']:>6.2f}{rd:>8}{s['n']:>5}")
+    print(f"잡음 제외 에포크: {summary['n_rejected_total']} / {summary['n_rejected_total'] + summary['n_epochs_total']}"
+          f"  (|z| > {args.reject_z})")
     if skipped:
         print(f"건너뜀 {len(skipped)}명 (metrics.json의 skipped 참고)")
     print(f"→ {out}/metrics.json, per_subject.csv")
