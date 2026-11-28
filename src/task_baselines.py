@@ -7,7 +7,9 @@
 - persistence  : 미래 = 마지막 값 그대로
 - erp_loo      : 같은 사람의 다른 에포크 평균(leave-one-out). 자극 고정 신호라면 이게 꽤 강함.
                  → 신경망이 이것도 못 이기면 "그 사람의 평균 반응"을 외운 것과 다를 바 없음
-- var{p}_{N}s  : 그 사람 휴지기 변환본(z-score)에서 N초(5/10/60)로 맞춘 VAR(p). 사람별 구조 템플릿 실험.
+- ar{p}_{N}s   : 그 사람 휴지기 변환본(z-score) 앞 N초(5/10/60)로 맞춘 채널별 AR(p). 채널당 계수 p+1개.
+- var{p}_{N}s  : 같은 N초로 맞춘 VAR(p) (채널 간 관계 포함, 채널당 계수 p×C+1개).
+                 ridge는 적합 구간 뒤 20%에서 H칸 이어 예측 오차로 고름 (과제 데이터는 안 씀).
 
 입력 형식
 - 과제 에포크 : data/task_epochs/{sub}.npz  (src.task_epochs 출력, µV, ch_mean/ch_std 포함)
@@ -67,47 +69,125 @@ def zscore(x, mu, sd):
     return (x - mu[None, None, :]) / (sd[None, None, :] + 1e-6)
 
 
-# ---------------------------------------------------------------- VAR (numpy, 사람별)
-class SubjectVAR:
-    """휴지기 z-score 신호(시간, 채널)의 앞 N초로 VAR(p) ridge 추정. src.baselines.VAR과 같은 수식."""
+# ---------------------------------------------------------------- 사람별 선형 모델 (numpy)
+RIDGES = (1e-3, 1e-2, 1e-1, 1.0)      # 상대 ridge 후보: lam = r × (XtX 대각 평균)
 
-    def __init__(self, order=10, ridge=1.0):
-        self.p, self.ridge, self.A = order, ridge, None
 
-    def fit(self, segments, n_samples):
-        """segments: [(T_i, C) 배열,...] 구간 경계를 넘지 않게 각 구간 안에서 (과거 p → 다음 1) 쌍 수집."""
-        C = segments[0].shape[1]
-        D = self.p * C + 1
-        XtX = np.zeros((D, D), np.float64)
-        XtY = np.zeros((D, C), np.float64)
-        used = 0
-        for s in segments:
-            if used >= n_samples:
-                break
-            s = s[: n_samples - used + self.p].astype(np.float64)     # 이 구간에서 쓸 만큼만
-            if len(s) <= self.p:
-                continue
-            ts = np.arange(self.p, len(s))
-            lags = np.stack([s[ts - k] for k in range(1, self.p + 1)], axis=1)   # (n, p, C), 최근 lag 먼저
-            feat = np.concatenate([lags.reshape(len(ts), -1), np.ones((len(ts), 1))], axis=1)
-            XtX += feat.T @ feat
-            XtY += feat.T @ s[ts]
-            used += len(ts)
-        if used == 0:
-            raise ValueError("VAR 적합용 표본이 없음")
-        XtX += self.ridge * np.eye(D)
-        self.A = np.linalg.solve(XtX, XtY).astype(np.float32)       # (D, C)
-        self.n_fit = used
+def take_chunks(segments, n_samples):
+    """구간들의 앞에서부터 총 n_samples 만큼 잘라 리스트로 (구간 경계는 넘지 않음)."""
+    out, used = [], 0
+    for s in segments:
+        if used >= n_samples:
+            break
+        c = s[: n_samples - used]
+        out.append(c.astype(np.float64))
+        used += len(c)
+    return out
+
+
+def split_chunks(chunks, frac=0.8):
+    """시간 순서로 앞 frac = 적합용, 뒤 = ridge 고르기용."""
+    cut = int(sum(len(c) for c in chunks) * frac)
+    tr, va, seen = [], [], 0
+    for c in chunks:
+        k = min(max(cut - seen, 0), len(c))
+        if k > 0:
+            tr.append(c[:k])
+        if k < len(c):
+            va.append(c[k:])
+        seen += len(c)
+    return tr, va
+
+
+def lagged(s, p):
+    ts = np.arange(p, len(s))
+    return np.stack([s[ts - k] for k in range(1, p + 1)], axis=1), s[ts]      # (n, p, C) 최근 lag 먼저, (n, C)
+
+
+class _Linear:
+    """공통: 적합 구간 앞 80%로 맞추고 뒤 20%에서 H칸 이어 예측 오차로 ridge를 고른 뒤, 전체로 다시 맞춤.
+    (과제 데이터는 ridge 선택에 전혀 쓰지 않음)"""
+
+    def __init__(self, order=10):
+        self.p, self.A, self.ridge = order, None, None
+
+    def fit(self, chunks, horizon, ridges=RIDGES):
+        chunks = [c for c in chunks if len(c) > self.p]
+        if not chunks:
+            raise ValueError("적합용 표본이 없음")
+        tr, va = split_chunks(chunks)
+        tr = [c for c in tr if len(c) > self.p]
+        ctx, tgt = [], []
+        for c in va:
+            for t in range(0, len(c) - self.p - horizon + 1, self.p):
+                ctx.append(c[t:t + self.p]); tgt.append(c[t + self.p:t + self.p + horizon])
+        best = ridges[-1]
+        if tr and ctx and len(ridges) > 1:
+            ctx, tgt = np.stack(ctx).astype(np.float32), np.stack(tgt)
+            G, B = self._gram(tr)
+            errs = []
+            for r in ridges:
+                self.A = self._solve(G, B, r)
+                with np.errstate(all="ignore"):
+                    e = float(((self.predict(ctx, horizon) - tgt) ** 2).mean())
+                errs.append(e if np.isfinite(e) else np.inf)
+            best = ridges[int(np.argmin(errs))]
+        G, B = self._gram(chunks)
+        self.A, self.ridge = self._solve(G, B, best), best
         return self
 
+
+class SubjectVAR(_Linear):
+    """VAR(p): 모든 채널의 과거 p칸 → 다음 1칸. 채널당 계수 p×C+1개 (129채널이면 1,291개)."""
+
+    def _gram(self, chunks):
+        C = chunks[0].shape[1]; D = self.p * C + 1
+        G, B = np.zeros((D, D)), np.zeros((D, C))
+        for c in chunks:
+            lags, y = lagged(c, self.p)
+            f = np.concatenate([lags.reshape(len(y), -1), np.ones((len(y), 1))], axis=1)
+            G += f.T @ f; B += f.T @ y
+        return G, B
+
+    def _solve(self, G, B, r):
+        lam = r * np.trace(G) / len(G)
+        return np.linalg.solve(G + lam * np.eye(len(G)), B).astype(np.float32)       # (D, C)
+
     def predict(self, x, horizon):
-        """x: (B, L, C), L >= p → (B, horizon, C)"""
-        B = x.shape[0]
+        n = x.shape[0]
         hist = x[:, -self.p:, :].astype(np.float32)
         outs = []
         for _ in range(horizon):
-            feat = np.concatenate([hist[:, ::-1, :].reshape(B, -1), np.ones((B, 1), np.float32)], axis=1)
-            nxt = feat @ self.A
+            f = np.concatenate([hist[:, ::-1, :].reshape(n, -1), np.ones((n, 1), np.float32)], axis=1)
+            nxt = f @ self.A
+            outs.append(nxt)
+            hist = np.concatenate([hist[:, 1:], nxt[:, None]], axis=1)
+        return np.stack(outs, axis=1)
+
+
+class SubjectAR(_Linear):
+    """채널별 AR(p): 각 채널이 자기 과거 p칸만 봄. 채널당 계수 p+1개라 5초로도 충분히 맞춰짐."""
+
+    def _gram(self, chunks):
+        C = chunks[0].shape[1]; D = self.p + 1
+        G, B = np.zeros((C, D, D)), np.zeros((C, D))
+        for c in chunks:
+            lags, y = lagged(c, self.p)
+            f = np.concatenate([lags, np.ones((len(y), 1, C))], axis=1)            # (n, p+1, C)
+            G += np.einsum("nic,njc->cij", f, f); B += np.einsum("nic,nc->ci", f, y)
+        return G, B
+
+    def _solve(self, G, B, r):
+        D = G.shape[1]
+        lam = r * np.trace(G, axis1=1, axis2=2) / D
+        return np.linalg.solve(G + lam[:, None, None] * np.eye(D), B[..., None])[..., 0].astype(np.float32)   # (C, p+1)
+
+    def predict(self, x, horizon):
+        hist = x[:, -self.p:, :].astype(np.float32)
+        w, b = self.A[:, :self.p].T, self.A[:, self.p]                              # (p, C), (C,)
+        outs = []
+        for _ in range(horizon):
+            nxt = (hist[:, ::-1, :] * w[None]).sum(1) + b
             outs.append(nxt)
             hist = np.concatenate([hist[:, 1:], nxt[:, None]], axis=1)
         return np.stack(outs, axis=1)
@@ -160,7 +240,6 @@ def main():
     ep_root = Path(cfg["paths"].get("task_epochs_root", "data/task_epochs"))
     prep_npy = Path(cfg["paths"].get("prep_npy", "data/prep_npy"))
     order = args.var_order or cfg.get("baselines", {}).get("var_order", 10)
-    ridge = cfg.get("baselines", {}).get("var_ridge", 1.0)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -169,10 +248,11 @@ def main():
         files = files[: args.limit]
     if not files:
         raise SystemExit(f"{ep_root} 에 에포크 npz가 없음")
-    print(f"에포크 파일 {len(files)}개, VAR(p={order}, ridge={ridge}), 적합 길이 {args.fit_sec}초", flush=True)
+    print(f"에포크 파일 {len(files)}개, AR/VAR(p={order}), 적합 길이 {args.fit_sec}초", flush=True)
 
     per_sub, skipped = [], []
-    names = ["zero", "persistence", "erp_loo"] + [f"var{order}_{int(s)}s" for s in args.fit_sec]
+    names = (["zero", "persistence", "erp_loo"] + [f"ar{order}_{int(s)}s" for s in args.fit_sec]
+             + [f"var{order}_{int(s)}s" for s in args.fit_sec])
     t0 = time.time()
     for i, f in enumerate(files):
         sub = f.stem
@@ -213,17 +293,26 @@ def main():
         elif rch != ch:
             row["var_note"] = "채널 순서 불일치"
         else:
+            p_use = min(order, L)
             if L < order:
-                row["var_note"] = f"입력 {L}칸 < VAR 차수 {order}: 차수를 {L}로 낮춤"
+                row["var_note"] = f"입력 {L}칸 < 차수 {order}: 차수를 {L}로 낮춤"
             for s in args.fit_sec:
-                var = SubjectVAR(order=min(order, L), ridge=ridge).fit(segs, int(s * sfreq))
-                preds[f"var{order}_{int(s)}s"] = var.predict(ctx, H)
+                ch_ = take_chunks(segs, int(s * sfreq))
+                for tag, cls in (("ar", SubjectAR), ("var", SubjectVAR)):
+                    m = cls(order=p_use).fit(ch_, H)
+                    with np.errstate(all="ignore"):
+                        pr = m.predict(ctx, H)
+                    pr = np.nan_to_num(pr, nan=1e6, posinf=1e6, neginf=-1e6)
+                    preds[f"{tag}{order}_{int(s)}s"] = pr
+                    row[f"{tag}{order}_{int(s)}s_ridge"] = m.ridge
 
         for name, p in preds.items():
             sc = scores(p, y)
             row[f"{name}_r2"] = sc["r2"]
             row[f"{name}_mse"] = sc["mse"]
             row[f"{name}_corr"] = sc["corr"]
+            row[f"{name}_r2_early"] = float(np.mean(sc["r2_per_step"][:L]))      # 예측 첫 40 ms 구간
+            row[f"{name}_div"] = float((np.abs(p).max((1, 2)) > 10).mean())       # 발산한 에포크 비율 (|z|>10)
             row[f"{name}_steps"] = sc
         per_sub.append(row)
         print(f"  {i + 1}/{len(files)} {sub}  에포크 {n_ep}, {time.time() - ts:.1f}s"
@@ -244,14 +333,20 @@ def main():
         mse = np.array([r[f"{name}_mse"] for r in rows])
         corr = np.array([r[f"{name}_corr"] for r in rows])
         steps = np.array([r[f"{name}_steps"]["r2_per_step"] for r in rows]).mean(0)
+        early = np.array([r[f"{name}_r2_early"] for r in rows])
+        div = np.array([r[f"{name}_div"] for r in rows])
+        rd = [r[f"{name}_ridge"] for r in rows if f"{name}_ridge" in r]
         summary["baselines"][name] = {
+            "r2_early_mean": float(early.mean()), "diverged_frac": float(div.mean()),
+            "ridge_median": float(np.median(rd)) if rd else None,
+            "frac_subjects_beating_zero": float((r2 > 0).mean()),
             "n": len(rows), "r2_mean": float(r2.mean()), "r2_std": float(r2.std()),
             "r2_median": float(np.median(r2)), "mse_mean": float(mse.mean()),
             "corr_mean": float(corr.mean()), "r2_per_step_mean": steps.round(4).tolist()}
     summary["skipped"] = skipped
     (out / "metrics.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False))
 
-    keys = ["subject", "n_epochs", "var_note"] + [f"{n}_{m}" for n in names for m in ("r2", "mse", "corr")]
+    keys = ["subject", "n_epochs", "var_note"] + [f"{n}_{m}" for n in names for m in ("r2", "r2_early", "mse", "corr", "div", "ridge")]
     with open(out / "per_subject.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=keys, extrasaction="ignore")
         w.writeheader()
@@ -259,10 +354,12 @@ def main():
 
     print(f"\n[task baselines] {len(per_sub)}명, 입력 {args.context_ms:.0f}ms → 예측 {args.horizon_ms:.0f}ms"
           f"  (R²: 1=완벽, 0=0예측과 같음, 음수=0예측보다 나쁨)")
-    print(f"{'baseline':<16}{'R² mean':>9}{'±sd':>8}{'median':>9}{'MSE':>8}{'corr':>7}{'n':>5}")
+    print("첫40ms = 예측 구간의 처음 40 ms만 본 R², 발산 = |z|>10까지 튄 에포크 비율, >0 = R²가 0보다 큰 사람 비율")
+    print(f"{'baseline':<14}{'R² mean':>9}{'±sd':>8}{'median':>9}{'첫40ms':>8}{'corr':>7}{'발산':>7}{'>0':>6}{'ridge':>8}{'n':>5}")
     for name, s in summary["baselines"].items():
-        print(f"{name:<16}{s['r2_mean']:>9.3f}{s['r2_std']:>8.3f}{s['r2_median']:>9.3f}"
-              f"{s['mse_mean']:>8.3f}{s['corr_mean']:>7.3f}{s['n']:>5}")
+        rd = f"{s['ridge_median']:g}" if s["ridge_median"] is not None else "-"
+        print(f"{name:<14}{s['r2_mean']:>9.3f}{s['r2_std']:>8.3f}{s['r2_median']:>9.3f}{s['r2_early_mean']:>9.3f}"
+              f"{s['corr_mean']:>7.3f}{s['diverged_frac']:>8.2f}{s['frac_subjects_beating_zero']:>6.2f}{rd:>8}{s['n']:>5}")
     if skipped:
         print(f"건너뜀 {len(skipped)}명 (metrics.json의 skipped 참고)")
     print(f"→ {out}/metrics.json, per_subject.csv")
