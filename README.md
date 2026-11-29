@@ -1,4 +1,50 @@
-# HBN EEG Forecasting — 시그널 파트 (EEG-only 모델)
+# HBN EEG Forecasting — 시그널 파트
+
+> **현재 목표 (2026-11~): 자극 직후 예측.** 시각 자극(surroundSupp)이 뜬 직후 40 ms(10칸)를 보고 이후 300 ms(75칸)를 예측.
+> 아래 "자극 직후 예측" 절이 지금 쓰는 파이프라인이고, 그 뒤의 휴지기(1초→0.1초) 설명은 이전 단계 기록입니다.
+
+## 자극 직후 예측 (현재)
+
+```
+scripts/download_hbn.py      과제 EEG 원본 받기 (configs/task.yaml, --ids 로 사람 목록 지정)
+src/task_epochs.py           전처리 후 자극 시점 기준으로 자르기 → data/task_epochs/{sub}.npz
+src/task_baselines.py        기준선 채점: zero / persistence / ERP 평균 / 전극별 AR / VAR
+src/task_train.py            신경망: 휴지기로 학습 → 과제 에포크(test 사람)에서 채점
+src/model.py                 신경망 몸통. forward(x, adj) 의 adj 가 구조 행렬이 들어갈 자리
+```
+
+**데이터 형식** `data/task_epochs/{sub}.npz`
+- `epochs` (에포크 수, 129 전극, 175칸) µV, 250 Hz, 자극 전 0.2초 ~ 후 0.5초. 자극 시작 = 50번째 칸
+- `ch_names`, `ch_mean`, `ch_std`(전극별 z-score용), `run`, `onset_sec`
+- 읽기: `from src.task_baselines import load_epochs` → (에포크, 시간, 전극) 순서로 돌려줌
+
+**전처리 (확정)**: 1–45 Hz + 60 Hz 노치, 불량 전극 보간(기준 5), 평균 기준, 250 Hz, 전극별 z-score,
+|z|>8 에포크 제외. 설정별 비교 결과와 이유는 프로젝트 문서 `기준선-결과-로그` 참고.
+R² 크기는 필터 설정에 크게 좌우되므로 **같은 전처리·같은 채점 코드**로만 비교할 것.
+
+**채점**: `from src.task_baselines import scores` → `scores(pred, y)` (둘 다 (에포크, 75, 전극), z-score 단위).
+사람별로 계산해 사람 평균을 낸다. R²: 1 = 완벽, 0 = 0 예측과 같음.
+
+**평가 대상**: `runs_full/splits.json` 의 test 248명 중 surroundSupp 데이터가 있는 181명.
+
+**기준선 (181명, R² 평균)**: persistence −0.42 / ERP 평균 0.03 / 전극별 AR(10) 휴지기 60초 **0.14** / VAR(10) 0 이하.
+AR은 자극 후 약 150 ms까지 유효. 신경망·구조 결합이 넘어야 할 값은 AR.
+
+```bash
+# 기준선
+jobsubmit -p 4000ada -c 3 -m 20G -G 1 -t 0-01:00:00 bash scripts/job_task_baselines.sh
+# 신경망 (빠른 확인 → 본 실행)
+jobsubmit -p 4000ada -c 3 -m 20G -G 1 -t 0-00:30:00 bash scripts/job_task_train.sh --max-subjects 30 --epochs 2 --test-limit 10 --name quick
+jobsubmit -p 4000ada -c 3 -m 20G -G 1 -t 0-06:00:00 bash scripts/job_task_train.sh
+```
+
+**구조 결합 (팀원)**: `src/model.py` 의 `GraphConv` 가 참고 구현. `spatial="gcn"` 으로 만들고 `forward(x, adj)` 에
+adj (N, N) 또는 (배치, N, N) 를 넣는다. **x 의 노드 순서 = adj 의 행/열 순서**여야 한다 (지금 x 는 전극 129개, `ch_names` 순서).
+`src/task_train.py` 의 `TaskForecaster.forward(ctx, coef, adj)` 가 adj 를 그대로 전달한다.
+
+---
+
+# (이전 단계) 휴지기 1초 → 0.1초
 
 HBN 휴지기(RestingState) EEG로 **과거 1초 → 미래 0.1초**를 예측하는 EEG-only 모델과 baseline.
 H1("EEG only vs EEG + A_p")의 **비교 기준선**이고, 팀원의 GCN 병합 모델의 **몸통**이 됨.
