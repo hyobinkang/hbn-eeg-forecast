@@ -63,19 +63,45 @@ def find_task_files(bids_root, task, runs):
 
 
 def clean_raw(raw, p):
-    """preprocess.py 2~5단계와 같은 처리. (raw는 preload 상태여야 함)"""
+    """preprocess.py 2~5단계와 같은 처리. (raw는 preload 상태여야 함)
+
+    filter_phase (config preprocess.filter_phase 또는 --phase):
+      zero    : 기본. 앞뒤 값을 같이 쓰는 필터(시점이 안 밀림). 분석용 관례지만,
+                예측 과제에서는 입력 구간에 그 뒤(정답 구간)의 값이 조금 섞인다.
+      forward : 과거 값만 쓰는 필터(IIR Butterworth 4차, 한 방향). 정답이 입력에 섞이지 않는다.
+                대신 파형이 조금 늦게 나타난다. 다운샘플도 필터 없이 건너뛰기(2칸마다 1칸)로 한다.
+    반환: raw, 불량 채널, dec(데이터를 꺼낸 뒤 dec칸마다 1칸만 쓰면 목표 sfreq)
+    """
+    phase = p.get("filter_phase", "zero")
     raw.set_montage(mne.channels.make_standard_montage("GSN-HydroCel-129"), on_missing="warn")
-    raw.filter(p["l_freq"], p["h_freq"], picks="eeg")
-    if p.get("notch") and p["notch"] < raw.info["sfreq"] / 2:
-        raw.notch_filter(p["notch"], picks="eeg")
+    notch = p.get("notch") if p.get("notch") and p["notch"] < raw.info["sfreq"] / 2 else None
+    if phase == "zero":
+        raw.filter(p["l_freq"], p["h_freq"], picks="eeg")
+        if notch:
+            raw.notch_filter(notch, picks="eeg")
+    elif phase == "forward":
+        ip = dict(order=4, ftype="butter", output="sos")
+        raw.filter(p["l_freq"], p["h_freq"], picks="eeg", method="iir", phase="forward", iir_params=ip)
+        if notch:
+            raw.notch_filter(notch, picks="eeg", method="iir", phase="forward",
+                             iir_params=dict(order=2, ftype="butter", output="sos"), notch_widths=2.0)
+    else:
+        raise ValueError(f"filter_phase는 zero 또는 forward: {phase}")
     bads = find_bad_channels(raw, p["bad_channel_z"])
     raw.info["bads"] = bads
     if bads:
         raw.interpolate_bads(reset_bads=True)
     if p["reference"] == "average":
         raw.set_eeg_reference("average", projection=False)
-    raw.resample(p["sfreq"])
-    return raw, bads
+    dec = 1
+    if phase == "zero":
+        raw.resample(p["sfreq"])
+    else:
+        ratio = raw.info["sfreq"] / p["sfreq"]
+        if abs(ratio - round(ratio)) > 1e-6:
+            raise ValueError(f"forward 모드는 정수배 다운샘플만 지원 ({raw.info['sfreq']} → {p['sfreq']})")
+        dec = int(round(ratio))
+    return raw, bads, dec
 
 
 def cut_epochs(data, sf, onsets_sec, tmin, tmax):
@@ -115,9 +141,9 @@ def process_subject(sub, files, cfg, out_root: Path):
         t0 = max(0.0, ev[0][0] + t["tmin"] - 2.0)
         t1 = min(raw.times[-1], ev[-1][0] + t["tmax"] + 2.0)
         raw.crop(t0, t1)
-        raw, bads = clean_raw(raw, p)
-        sf = raw.info["sfreq"]
-        data = (raw.get_data() * 1e6).astype(np.float32)
+        raw, bads, dec = clean_raw(raw, p)
+        sf = raw.info["sfreq"] / dec
+        data = (raw.get_data()[:, ::dec] * 1e6).astype(np.float32)
         eps, kept = cut_epochs(data, sf, [o - t0 for o, _ in ev], t["tmin"], t["tmax"])
         vals = [v for (o, v) in ev if (o - t0) in kept]
         all_eps.append(eps)
@@ -157,8 +183,18 @@ def main():
     ap.add_argument("--config", default="configs/task.yaml")
     ap.add_argument("--index", type=int, help="이 번호 사람 하나만 (0부터)")
     ap.add_argument("--list-events", action="store_true", help="첫 사람의 이벤트 이름·개수만 출력하고 끝")
+    ap.add_argument("--phase", choices=["zero", "forward"], help="필터 방식 덮어쓰기 (clean_raw 설명 참고)")
+    ap.add_argument("--l-freq", type=float, help="고역통과 경계(Hz) 덮어쓰기. 예: 0.1")
+    ap.add_argument("--out", help="저장 폴더 덮어쓰기 (전처리 비교 실험용)")
+    ap.add_argument("--limit", type=int, help="앞 N명만")
     args = ap.parse_args()
     cfg = load_config(args.config)
+    if args.phase:
+        cfg["preprocess"]["filter_phase"] = args.phase
+    if args.l_freq is not None:
+        cfg["preprocess"]["l_freq"] = args.l_freq
+    if args.out:
+        cfg["paths"]["task_epochs_root"] = args.out
     d, t = cfg["download"], cfg["task_epochs"]
     subjects = find_task_files(cfg["paths"]["bids_root"], d["task"], d.get("runs"))
     subs = sorted(subjects)
@@ -170,6 +206,10 @@ def main():
         return
     if args.index is not None:
         subs = [subs[args.index]]
+    if args.limit:
+        subs = subs[: args.limit]
+    pp = cfg["preprocess"]
+    print(f"필터 {pp['l_freq']}–{pp['h_freq']}Hz, 방식 {pp.get('filter_phase', 'zero')}, 저장 {cfg['paths']['task_epochs_root']}")
     out_root = Path(cfg["paths"]["task_epochs_root"])
     log = []
     for sub in subs:

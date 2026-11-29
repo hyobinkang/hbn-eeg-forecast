@@ -204,6 +204,14 @@ def resting_segments(prep_npy_root, sub):
     return segs, [str(c) for c in m["ch_names"]]
 
 
+def front_channels(n):
+    """GSN-HydroCel-129 전극 중 머리 가장 앞쪽(눈에 가까운) n개의 이름."""
+    import mne
+    pos = mne.channels.make_standard_montage("GSN-HydroCel-129").get_positions()["ch_pos"]
+    order = sorted(pos, key=lambda c: -pos[c][1])          # y축 = 앞쪽
+    return set(order[:n])
+
+
 # ---------------------------------------------------------------- 지표
 def scores(pred, y):
     """pred, y: (n_ep, H, C). 사람 단위 R²(전체 분산 대비), MSE, 칸별 MSE·R², 시공간 상관."""
@@ -235,11 +243,17 @@ def main():
     ap.add_argument("--limit", type=int, help="앞 N명만 (빠른 확인)")
     ap.add_argument("--reject-z", type=float, default=8.0,
                     help="입력+정답 구간에 |z|가 이 값을 넘는 에포크는 잡음으로 보고 제외 (휴지기 창과 같은 8). 0이면 끄기")
+    ap.add_argument("--epochs-root", help="에포크 폴더 덮어쓰기 (전처리 비교 실험용)")
+    ap.add_argument("--drop-front", type=int, default=0,
+                    help="머리 가장 앞쪽 전극 N개를 채점에서 제외 (눈 깜빡임 영향 확인용). 예: 25")
     ap.add_argument("--out", default="runs_task/baselines")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
-    ep_root = Path(cfg["paths"].get("task_epochs_root", "data/task_epochs"))
+    ep_root = Path(args.epochs_root or cfg["paths"].get("task_epochs_root", "data/task_epochs"))
+    front = front_channels(args.drop_front) if args.drop_front else set()
+    if front:
+        print(f"채점 제외 전극(앞쪽 {len(front)}개): {sorted(front, key=lambda c: (len(c), c))}", flush=True)
     prep_npy = Path(cfg["paths"].get("prep_npy", "data/prep_npy"))
     order = args.var_order or cfg.get("baselines", {}).get("var_order", 10)
     out = Path(args.out)
@@ -315,6 +329,10 @@ def main():
                     preds[f"{tag}{order}_{int(s)}s"] = pr
                     row[f"{tag}{order}_{int(s)}s_ridge"] = m.ridge
 
+        if front:
+            keep_ch = np.array([c not in front for c in ch])
+            y = y[:, :, keep_ch]
+            preds = {k: v[:, :, keep_ch] for k, v in preds.items()}
         for name, p in preds.items():
             sc = scores(p, y)
             row[f"{name}_r2"] = sc["r2"]
@@ -334,7 +352,8 @@ def main():
     summary = {"n_subjects": len(per_sub), "n_epochs_total": int(sum(r["n_epochs"] for r in per_sub)),
                "n_rejected_total": int(sum(r["n_rejected"] for r in per_sub)), "reject_z": args.reject_z,
                "context_ms": args.context_ms, "horizon_ms": args.horizon_ms, "var_order": order,
-               "fit_sec": args.fit_sec, "norm": args.norm, "baselines": {}}
+               "fit_sec": args.fit_sec, "norm": args.norm, "epochs_root": str(ep_root),
+               "drop_front": args.drop_front, "baselines": {}}
     for name in names:
         rows = [r for r in per_sub if f"{name}_r2" in r]
         if not rows:
