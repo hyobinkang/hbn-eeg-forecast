@@ -238,8 +238,10 @@ def main():
     ap.add_argument("--horizon-ms", type=float, default=300.0, help="예측 길이 (ms)")
     ap.add_argument("--fit-sec", type=float, nargs="+", default=[5, 10, 60], help="VAR 적합용 휴지기 길이(초)")
     ap.add_argument("--var-order", type=int, default=None, help="기본: config baselines.var_order (10)")
-    ap.add_argument("--norm", choices=["task", "none"], default="task",
-                    help="task: 에포크 파일의 ch_mean/ch_std로 z-score (기본)")
+    ap.add_argument("--norm", choices=["task", "subject"], default="task",
+                    help="task: 전극마다 따로 크기를 1로 맞춤(기본). "
+                         "subject: 전극별 평균만 빼고, 크기는 그 사람의 전극 전체에 숫자 하나로 맞춤(전극 간 크기 차이 보존)")
+    ap.add_argument("--no-var", action="store_true", help="VAR 생략 (빠른 비교용)")
     ap.add_argument("--limit", type=int, help="앞 N명만 (빠른 확인)")
     ap.add_argument("--reject-z", type=float, default=8.0,
                     help="입력+정답 구간에 |z|가 이 값을 넘는 에포크는 잡음으로 보고 제외 (휴지기 창과 같은 8). 0이면 끄기")
@@ -278,12 +280,15 @@ def main():
         except Exception as e:
             skipped.append(f"{sub}: {e}")
             continue
+        if "ch_mean" in d.files and "ch_std" in d.files:
+            mu, sd = d["ch_mean"].astype(np.float32), d["ch_std"].astype(np.float32)
+        else:
+            mu, sd = x.mean((0, 1)), x.std((0, 1))              # 파일에 없으면 에포크 전체로 계산
+        xz = zscore(x, mu, sd)                                  # 전극별 z-score: 잡음 에포크 판정은 항상 이것으로
         if args.norm == "task":
-            if "ch_mean" in d.files and "ch_std" in d.files:
-                x = zscore(x, d["ch_mean"].astype(np.float32), d["ch_std"].astype(np.float32))
-            else:
-                mu = x.mean((0, 1)); sd = x.std((0, 1))        # 파일에 없으면 에포크 전체로 계산
-                x = zscore(x, mu, sd)
+            x = xz
+        else:                                                   # subject: 크기는 숫자 하나(전극별 표준편차의 평균)
+            x = (x - mu[None, None, :]) / (float(sd.mean()) + 1e-6)
         t_on = int(np.argmin(np.abs(times)))                    # 자극 시작(0초) 인덱스
         L = int(round(args.context_ms / 1000 * sfreq))
         H = int(round(args.horizon_ms / 1000 * sfreq))
@@ -292,7 +297,7 @@ def main():
             continue
         n_all = len(x)
         if args.reject_z > 0:
-            keep = np.abs(x[:, t_on:t_on + L + H, :]).max((1, 2)) <= args.reject_z
+            keep = np.abs(xz[:, t_on:t_on + L + H, :]).max((1, 2)) <= args.reject_z
             x = x[keep]
             if len(x) < 2:
                 skipped.append(f"{sub}: 잡음 제외 후 에포크 {len(x)}개")
@@ -321,7 +326,7 @@ def main():
                 row["var_note"] = f"입력 {L}칸 < 차수 {order}: 차수를 {L}로 낮춤"
             for s in args.fit_sec:
                 ch_ = take_chunks(segs, int(s * sfreq))
-                for tag, cls in (("ar", SubjectAR), ("var", SubjectVAR)):
+                for tag, cls in ((("ar", SubjectAR),) if args.no_var else (("ar", SubjectAR), ("var", SubjectVAR))):
                     m = cls(order=p_use).fit(ch_, H)
                     with np.errstate(all="ignore"):
                         pr = m.predict(ctx, H)

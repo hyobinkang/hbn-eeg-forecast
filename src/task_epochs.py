@@ -191,6 +191,7 @@ def main():
     ap.add_argument("--list-events", action="store_true", help="첫 사람의 이벤트 이름·개수만 출력하고 끝")
     ap.add_argument("--phase", choices=["zero", "minimum", "forward"], help="필터 방식 덮어쓰기 (clean_raw 설명 참고)")
     ap.add_argument("--l-freq", type=float, help="고역통과 경계(Hz) 덮어쓰기. 예: 0.1")
+    ap.add_argument("--bad-z", type=float, help="불량 전극 판정 기준 덮어쓰기 (기본 5). 낮을수록 더 많이 불량 처리")
     ap.add_argument("--out", help="저장 폴더 덮어쓰기 (전처리 비교 실험용)")
     ap.add_argument("--limit", type=int, help="앞 N명만")
     args = ap.parse_args()
@@ -199,6 +200,8 @@ def main():
         cfg["preprocess"]["filter_phase"] = args.phase
     if args.l_freq is not None:
         cfg["preprocess"]["l_freq"] = args.l_freq
+    if args.bad_z is not None:
+        cfg["preprocess"]["bad_channel_z"] = args.bad_z
     if args.out:
         cfg["paths"]["task_epochs_root"] = args.out
     d, t = cfg["download"], cfg["task_epochs"]
@@ -215,7 +218,7 @@ def main():
     if args.limit:
         subs = subs[: args.limit]
     pp = cfg["preprocess"]
-    print(f"필터 {pp['l_freq']}–{pp['h_freq']}Hz, 방식 {pp.get('filter_phase', 'zero')}, 저장 {cfg['paths']['task_epochs_root']}")
+    print(f"필터 {pp['l_freq']}–{pp['h_freq']}Hz, 방식 {pp.get('filter_phase', 'zero')}, 불량 전극 기준 {pp['bad_channel_z']}, 저장 {cfg['paths']['task_epochs_root']}")
     out_root = Path(cfg["paths"]["task_epochs_root"])
     log = []
     for sub in subs:
