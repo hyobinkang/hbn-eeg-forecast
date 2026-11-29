@@ -1,0 +1,4 @@
+# 20 Hz 기기 잡음: 20 Hz 세기가 주변 주파수의 5배 초과 (scripts/check_20hz.py --task)
+sub-NDARBA004KBT  # 136배
+sub-NDARKL053DWW  # 133배
+sub-NDARZV132DRG  # 110배
