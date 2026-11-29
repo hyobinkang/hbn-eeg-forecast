@@ -22,7 +22,7 @@ import numpy as np
 import torch
 
 from src.config import load_config
-from src.task_baselines import SubjectAR, load_epochs, resting_segments, scores, take_chunks, zscore
+from src.task_baselines import SubjectAR, load_epochs, load_exclude, resting_segments, scores, take_chunks, zscore
 from src.task_train import ar_rollout, batches, build_resting_cache
 
 
@@ -41,6 +41,8 @@ def main():
     ap.add_argument("--ridge", type=float, default=1e-3, help="상대 ridge (XtX 대각 평균의 배수)")
     ap.add_argument("--reject-z", type=float, default=8.0)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--exclude", default="data_lists/task_exclude.txt")
+    ap.add_argument("--exclude-rest", default="data_lists/rest_exclude.txt")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -54,7 +56,9 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     split = json.loads(Path(args.splits).read_text())
-    tr_subs = split["train"][:args.max_subjects] if args.max_subjects else split["train"]
+    ex_task, ex_rest = load_exclude(args.exclude), load_exclude(args.exclude_rest)
+    tr_subs = [x for x in split["train"] if x not in ex_rest]
+    tr_subs = tr_subs[:args.max_subjects] if args.max_subjects else tr_subs
     X, sid, coef, _, ch_names = build_resting_cache(
         prep_npy, tr_subs, L, H, args.order, args.fit_sec, args.windows_per_subject, args.seed,
         "train", Path("data/cache_task_train"), cond)
@@ -80,7 +84,7 @@ def main():
     W1, W2 = solve(G1, B1), solve(G2, B2)                          # (D1, H), (D2, H)
 
     # ---- 과제 에포크(test)에서 채점: task_train.test_on_task 와 같은 절차
-    files = [ep_root / f"{s}.npz" for s in split["test"] if (ep_root / f"{s}.npz").exists()]
+    files = [ep_root / f"{s}.npz" for s in split["test"] if s not in ex_task and (ep_root / f"{s}.npz").exists()]
     if args.test_limit:
         files = files[:args.test_limit]
     rows = []
@@ -132,6 +136,10 @@ def main():
         print(f"{'(참고) 신경망 ar_residual':24s}{m['r2_mean']:>9.3f}{m['r2_std']:>8.3f}{m['r2_median']:>9.3f}   "
               f"{[round(m['r2_per_step_mean'][i], 3) for i in idx]}")
     (run / "metrics.json").write_text(json.dumps(summ, indent=1, ensure_ascii=False))
+    import csv
+    with open(run / "per_subject.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=["subject", "linear_on_ar_r2", "linear_direct_r2", "ar_r2"], extrasaction="ignore")
+        w.writeheader(); w.writerows(rows)
     print(f"→ {run}/metrics.json")
 
 

@@ -31,6 +31,13 @@ import numpy as np
 from src.config import load_config
 
 
+def load_exclude(path):
+    """제외할 사람 목록 파일(한 줄에 ID 하나, # 뒤는 설명). 파일이 없으면 빈 집합."""
+    if not path or not Path(path).exists():
+        return set()
+    return {l.split()[0] for l in Path(path).read_text().splitlines() if l.strip() and not l.lstrip().startswith("#")}
+
+
 # ---------------------------------------------------------------- 에포크 읽기
 EPOCH_KEYS = ("epochs", "data", "X")
 
@@ -252,6 +259,8 @@ def main():
     ap.add_argument("--epochs-root", help="에포크 폴더 덮어쓰기 (전처리 비교 실험용)")
     ap.add_argument("--drop-front", type=int, default=0,
                     help="머리 가장 앞쪽 전극 N개를 채점에서 제외 (눈 깜빡임 영향 확인용). 예: 25")
+    ap.add_argument("--exclude", default="data_lists/task_exclude.txt",
+                    help="평가에서 뺄 사람 목록 (scripts/check_20hz.py 가 만듦). 파일이 없으면 아무도 안 뺌")
     ap.add_argument("--out", default="runs_task/baselines")
     args = ap.parse_args()
 
@@ -266,6 +275,11 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
 
     files = sorted(ep_root.glob("sub-*.npz"))
+    excl = load_exclude(args.exclude)
+    if excl:
+        n0 = len(files)
+        files = [f for f in files if f.stem not in excl]
+        print(f"제외 목록({args.exclude}) 적용: {n0}명 → {len(files)}명", flush=True)
     if args.limit:
         files = files[: args.limit]
     if not files:
