@@ -193,14 +193,18 @@ class SubjectAR(_Linear):
         return np.stack(outs, axis=1)
 
 
-def resting_segments(prep_npy_root, sub):
-    """convert_prep 결과에서 사용 구간들을 (T_i, C) float32 리스트로. 없으면 None."""
+def resting_segments(prep_npy_root, sub, cond=None):
+    """convert_prep 결과에서 사용 구간들을 (T_i, C) float32 리스트로. 없으면 None.
+    cond: 'eyes_open' 또는 'eyes_closed'를 주면 그 상태의 구간만."""
     npy, meta = Path(prep_npy_root) / f"{sub}.npy", Path(prep_npy_root) / f"{sub}.meta.npz"
     if not (npy.exists() and meta.exists()):
         return None, None
     m = np.load(meta)
     z = np.load(npy, mmap_mode="r")
-    segs = [np.asarray(z[int(s):int(e)], dtype=np.float32) for s, e in zip(m["seg_start"], m["seg_end"])]
+    segs = [np.asarray(z[int(s):int(e)], dtype=np.float32)
+            for s, e, c in zip(m["seg_start"], m["seg_end"], m["seg_cond"]) if cond is None or str(c) == cond]
+    if not segs:
+        return None, None
     return segs, [str(c) for c in m["ch_names"]]
 
 

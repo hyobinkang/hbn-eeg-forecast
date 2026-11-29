@@ -77,14 +77,14 @@ class TaskForecaster(torch.nn.Module):
 
 
 # ---------------------------------------------------------------- 휴지기 → 학습용 창 모음
-def build_resting_cache(prep_npy, subjects, L, H, order, fit_sec, n_per_sub, seed, tag, cache_dir):
+def build_resting_cache(prep_npy, subjects, L, H, order, fit_sec, n_per_sub, seed, tag, cache_dir, cond=None):
     """사람마다: 휴지기 앞 fit_sec초로 AR 적합, 그 '뒤' 구간에서 길이 L+H 창을 n_per_sub개 무작위 추출.
 
     AR을 맞춘 구간과 창을 뽑는 구간을 나누는 이유: 같은 구간이면 AR이 실제보다 잘 맞는 것처럼 보여서
     신경망이 "AR은 고칠 게 없다"고 잘못 배운다. (뒤 구간이 모자란 사람은 전체에서 뽑는다.)
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
-    f = cache_dir / f"{tag}_n{len(subjects)}_L{L}_H{H}_p{order}_fit{int(fit_sec)}s_k{n_per_sub}_s{seed}.npz"
+    f = cache_dir / f"{tag}_n{len(subjects)}_L{L}_H{H}_p{order}_fit{int(fit_sec)}s_k{n_per_sub}_s{seed}_{cond or 'all'}.npz"
     if f.exists():
         d = np.load(f, allow_pickle=True)
         print(f"  {tag}: 저장된 창 모음 사용 ({f.name}, 창 {len(d['X'])}개)", flush=True)
@@ -94,7 +94,7 @@ def build_resting_cache(prep_npy, subjects, L, H, order, fit_sec, n_per_sub, see
     X, sid, coefs, subs, ch_names = [], [], [], [], None
     t0 = time.time()
     for i, sub in enumerate(subjects):
-        segs, ch = resting_segments(prep_npy, sub)
+        segs, ch = resting_segments(prep_npy, sub, cond)
         if segs is None:
             continue
         if ch_names is None:
@@ -165,7 +165,7 @@ def eval_windows(model, X, sid, coef, L, bs, device):
 
 # ---------------------------------------------------------------- 과제 에포크에서 채점
 @torch.no_grad()
-def test_on_task(model, cfg, subjects, L, H, order, fit_sec, reject_z, ch_names, device, limit=None):
+def test_on_task(model, cfg, subjects, L, H, order, fit_sec, reject_z, ch_names, device, limit=None, cond=None):
     ep_root = Path(cfg["paths"].get("task_epochs_root", "data/task_epochs"))
     prep_npy = Path(cfg["paths"].get("prep_npy", "data/prep_npy"))
     files = [ep_root / f"{s}.npz" for s in subjects if (ep_root / f"{s}.npz").exists()]
@@ -184,7 +184,7 @@ def test_on_task(model, cfg, subjects, L, H, order, fit_sec, reject_z, ch_names,
             x = x[np.abs(x[:, t_on:t_on + L + H, :]).max((1, 2)) <= reject_z]
         if len(x) < 2:
             continue
-        segs, rch = resting_segments(prep_npy, sub)
+        segs, rch = resting_segments(prep_npy, sub, cond)
         if segs is None or rch != ch:
             continue
         ar = SubjectAR(order=order).fit(take_chunks(segs, int(fit_sec * sfreq)), H)
@@ -213,6 +213,8 @@ def main():
     ap.add_argument("--horizon-ms", type=float, default=300.0)
     ap.add_argument("--fit-sec", type=float, default=60.0, help="AR을 맞출 휴지기 길이(초)")
     ap.add_argument("--order", type=int, default=10)
+    ap.add_argument("--cond", choices=["all", "eyes_open", "eyes_closed"], default="all",
+                    help="휴지기 중 어떤 상태의 구간을 쓸지 (학습 창과 AR 적합 모두). 과제는 눈 뜬 상태이므로 eyes_open이 더 가까움")
     ap.add_argument("--windows-per-subject", type=int, default=150)
     ap.add_argument("--max-subjects", type=int, help="train/val 사람 수 제한 (빠른 확인용)")
     ap.add_argument("--test-limit", type=int, help="test 사람 수 제한 (빠른 확인용)")
@@ -228,7 +230,8 @@ def main():
     sf = cfg["preprocess"]["sfreq"]
     L, H = int(round(args.context_ms / 1000 * sf)), int(round(args.horizon_ms / 1000 * sf))
     prep_npy = Path(cfg["paths"].get("prep_npy", "data/prep_npy"))
-    name = args.name or f"{args.mode}-{args.spatial}"
+    cond = None if args.cond == "all" else args.cond
+    name = args.name or f"{args.mode}-{args.spatial}" + ("" if cond is None else f"-{cond}")
     run = Path(cfg["paths"].get("runs_root", "runs_task")) / name
     run.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
@@ -239,15 +242,15 @@ def main():
     tr_subs, va_subs = split["train"], split["val"]
     if args.max_subjects:
         tr_subs, va_subs = tr_subs[:args.max_subjects], va_subs[:max(2, args.max_subjects // 5)]
-    print(f"device={device}  mode={args.mode}  spatial={args.spatial}  입력 {L}칸 → 예측 {H}칸  "
+    print(f"device={device}  mode={args.mode}  spatial={args.spatial}  휴지기 구간={args.cond}  입력 {L}칸 → 예측 {H}칸  "
           f"train {len(tr_subs)}명 / val {len(va_subs)}명 / test {len(split['test'])}명", flush=True)
 
     cache = Path("data/cache_task_train")
     print("휴지기 창 모으는 중 (처음 한 번만 오래 걸림)", flush=True)
     Xtr, sid_tr, coef_tr, _, ch_names = build_resting_cache(
-        prep_npy, tr_subs, L, H, args.order, args.fit_sec, args.windows_per_subject, args.seed, "train", cache)
+        prep_npy, tr_subs, L, H, args.order, args.fit_sec, args.windows_per_subject, args.seed, "train", cache, cond)
     Xva, sid_va, coef_va, _, _ = build_resting_cache(
-        prep_npy, va_subs, L, H, args.order, args.fit_sec, max(20, args.windows_per_subject // 3), args.seed, "val", cache)
+        prep_npy, va_subs, L, H, args.order, args.fit_sec, max(20, args.windows_per_subject // 3), args.seed, "val", cache, cond)
     C = Xtr.shape[2]
     print(f"창 수 train {len(Xtr)} / val {len(Xva)}  (전극 {C}개)", flush=True)
 
@@ -300,11 +303,11 @@ def main():
         model.load_state_dict(torch.load(run / "best.pt", map_location=device, weights_only=False)["model"])
     print("\n과제 에포크(test)에서 채점 중", flush=True)
     rows = test_on_task(model, cfg, split["test"], L, H, args.order, args.fit_sec, args.reject_z,
-                        ch_names, device, args.test_limit)
+                        ch_names, device, args.test_limit, cond)
     if not rows:
         raise SystemExit("채점된 사람이 없음 (data/task_epochs, splits의 test 목록 확인)")
     summ = {"n_subjects": len(rows), "n_epochs_total": int(sum(r["n_epochs"] for r in rows)),
-            "mode": args.mode, "spatial": args.spatial, "fit_sec": args.fit_sec, "n_params": n_param,
+            "mode": args.mode, "spatial": args.spatial, "fit_sec": args.fit_sec, "cond": args.cond, "n_params": n_param,
             "train_windows": int(len(Xtr)), "val_mse": best, "val_ar_mse": va_ar, "methods": {}}
     for k in ("model", "ar", "erp_loo"):
         r2 = np.array([r[f"{k}_r2"] for r in rows])
