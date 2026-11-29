@@ -68,8 +68,10 @@ def clean_raw(raw, p):
     filter_phase (config preprocess.filter_phase 또는 --phase):
       zero    : 기본. 앞뒤 값을 같이 쓰는 필터(시점이 안 밀림). 분석용 관례지만,
                 예측 과제에서는 입력 구간에 그 뒤(정답 구간)의 값이 조금 섞인다.
-      forward : 과거 값만 쓰는 필터(IIR Butterworth 4차, 한 방향). 정답이 입력에 섞이지 않는다.
-                대신 파형이 조금 늦게 나타난다. 다운샘플도 필터 없이 건너뛰기(2칸마다 1칸)로 한다.
+      minimum : zero와 같은 종류(FIR), 같은 통과 대역인데 과거 값만 쓰도록 바꾼 것(최소 위상).
+                "섞는 방향"만 다르므로 zero와 직접 비교하기에 가장 공정하다.
+      forward : 과거 값만 쓰는 다른 종류의 필터(IIR Butterworth 4차). 종류까지 달라 비교가 덜 깨끗하다.
+      minimum·forward는 다운샘플도 필터 없이 건너뛰기(2칸마다 1칸)로 한다.
     반환: raw, 불량 채널, dec(데이터를 꺼낸 뒤 dec칸마다 1칸만 쓰면 목표 sfreq)
     """
     phase = p.get("filter_phase", "zero")
@@ -79,6 +81,10 @@ def clean_raw(raw, p):
         raw.filter(p["l_freq"], p["h_freq"], picks="eeg")
         if notch:
             raw.notch_filter(notch, picks="eeg")
+    elif phase == "minimum":
+        raw.filter(p["l_freq"], p["h_freq"], picks="eeg", phase="minimum")
+        if notch:
+            raw.notch_filter(notch, picks="eeg", phase="minimum")
     elif phase == "forward":
         ip = dict(order=4, ftype="butter", output="sos")
         raw.filter(p["l_freq"], p["h_freq"], picks="eeg", method="iir", phase="forward", iir_params=ip)
@@ -86,7 +92,7 @@ def clean_raw(raw, p):
             raw.notch_filter(notch, picks="eeg", method="iir", phase="forward",
                              iir_params=dict(order=2, ftype="butter", output="sos"), notch_widths=2.0)
     else:
-        raise ValueError(f"filter_phase는 zero 또는 forward: {phase}")
+        raise ValueError(f"filter_phase는 zero, minimum, forward 중 하나: {phase}")
     bads = find_bad_channels(raw, p["bad_channel_z"])
     raw.info["bads"] = bads
     if bads:
@@ -99,7 +105,7 @@ def clean_raw(raw, p):
     else:
         ratio = raw.info["sfreq"] / p["sfreq"]
         if abs(ratio - round(ratio)) > 1e-6:
-            raise ValueError(f"forward 모드는 정수배 다운샘플만 지원 ({raw.info['sfreq']} → {p['sfreq']})")
+            raise ValueError(f"{phase} 모드는 정수배 다운샘플만 지원 ({raw.info['sfreq']} → {p['sfreq']})")
         dec = int(round(ratio))
     return raw, bads, dec
 
@@ -183,7 +189,7 @@ def main():
     ap.add_argument("--config", default="configs/task.yaml")
     ap.add_argument("--index", type=int, help="이 번호 사람 하나만 (0부터)")
     ap.add_argument("--list-events", action="store_true", help="첫 사람의 이벤트 이름·개수만 출력하고 끝")
-    ap.add_argument("--phase", choices=["zero", "forward"], help="필터 방식 덮어쓰기 (clean_raw 설명 참고)")
+    ap.add_argument("--phase", choices=["zero", "minimum", "forward"], help="필터 방식 덮어쓰기 (clean_raw 설명 참고)")
     ap.add_argument("--l-freq", type=float, help="고역통과 경계(Hz) 덮어쓰기. 예: 0.1")
     ap.add_argument("--out", help="저장 폴더 덮어쓰기 (전처리 비교 실험용)")
     ap.add_argument("--limit", type=int, help="앞 N명만")
