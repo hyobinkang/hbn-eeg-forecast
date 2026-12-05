@@ -194,6 +194,7 @@ def main():
     ap.add_argument("--bad-z", type=float, help="불량 전극 판정 기준 덮어쓰기 (기본 5). 낮을수록 더 많이 불량 처리")
     ap.add_argument("--out", help="저장 폴더 덮어쓰기 (전처리 비교 실험용)")
     ap.add_argument("--limit", type=int, help="앞 N명만")
+    ap.add_argument("--shard", help="i/n: 사람 목록을 n등분해 i번째만 처리 (0부터). Job 여러 개로 나눠 돌릴 때. 예: 0/2, 1/2")
     args = ap.parse_args()
     cfg = load_config(args.config)
     if args.phase:
@@ -217,6 +218,10 @@ def main():
         subs = [subs[args.index]]
     if args.limit:
         subs = subs[: args.limit]
+    if args.shard:
+        i, n = (int(v) for v in args.shard.split("/"))
+        subs = subs[i::n]
+        print(f"나눠 돌리기 {i}/{n}: 이 Job은 {len(subs)}명")
     pp = cfg["preprocess"]
     print(f"필터 {pp['l_freq']}–{pp['h_freq']}Hz, 방식 {pp.get('filter_phase', 'zero')}, 불량 전극 기준 {pp['bad_channel_z']}, 저장 {cfg['paths']['task_epochs_root']}")
     out_root = Path(cfg["paths"]["task_epochs_root"])
@@ -229,7 +234,7 @@ def main():
         print(msg, flush=True)
         log.append(msg)
     if args.index is None:
-        (out_root / "task_epochs_log.json").write_text(json.dumps(log, ensure_ascii=False, indent=1))
+        (out_root / ("task_epochs_log" + (("_" + args.shard.replace("/", "of")) if args.shard else "") + ".json")).write_text(json.dumps(log, ensure_ascii=False, indent=1))
 
 
 if __name__ == "__main__":

@@ -34,6 +34,7 @@ def main():
     ap.add_argument("--thr", type=float, default=5.0)
     ap.add_argument("--epochs-root", default="data/task_epochs")
     ap.add_argument("--prep-npy", default="data/prep_npy")
+    ap.add_argument("--tag", help="과제 점검 결과 파일 이름 앞부분 (기본 task). 학습용 에포크: --task --epochs-root data/task_epochs_train --tag tasktrain")
     args = ap.parse_args()
     for kind in (["task"] if args.task else []) + (["rest"] if args.rest else []):
         res = {}
@@ -60,6 +61,9 @@ def main():
                     print(f"  휴지기 {i + 1}/{len(subs)}", flush=True)
         out = Path("data_lists")
         out.mkdir(exist_ok=True)
+        label = kind
+        if kind == "task" and args.tag:
+            kind = args.tag
         nan = sorted(s_ for s_, v_ in res.items() if not np.isfinite(v_))      # 계산 불가(값이 깨진 기록)
         res = {s_: v_ for s_, v_ in res.items() if np.isfinite(v_)}
         rows = sorted(res.items(), key=lambda kv: -kv[1])
@@ -67,11 +71,11 @@ def main():
             wr = csv.writer(fh); wr.writerow(["subject", "ratio_20hz"]); wr.writerows((s, round(v, 2)) for s, v in rows)
         bad = [(s, v) for s, v in rows if v > args.thr]
         with open(out / f"{kind}_exclude.txt", "w") as fh:
-            fh.write(f"# 20 Hz 기기 잡음: 20 Hz 세기가 주변 주파수의 {args.thr:g}배 초과 (scripts/check_20hz.py --{kind})\n")
+            fh.write(f"# 20 Hz 기기 잡음: 20 Hz 세기가 주변 주파수의 {args.thr:g}배 초과 (scripts/check_20hz.py --{label})\n")
             for s, v in bad:
                 fh.write(f"{s}  # {v:.0f}배\n")
         v = np.array([x for _, x in rows])
-        name = "과제" if kind == "task" else "휴지기"
+        name = "과제" if label == "task" else "휴지기"
         print(f"[{name}] {len(v)}명  중앙값 {np.median(v):.2f}배   2배 초과 {int((v > 2).sum())}명, {args.thr:g}배 초과 {len(bad)}명, 10배 초과 {int((v > 10).sum())}명")
         print("  상위 8명:", ", ".join(f"{s[4:]} {x:.1f}" for s, x in rows[:8]))
         if nan:
