@@ -1,5 +1,5 @@
 data/
 __pycache__/
 *.log
-data_lists/_batches/
+_batches/
 .DS_Store

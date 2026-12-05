@@ -5,7 +5,7 @@
 # - --no-capture-output + python -u: 로그가 바로바로 stdout.log에 찍힘
 N=${SLURM_CPUS_PER_TASK:-3}
 export OMP_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N MKL_NUM_THREADS=$N NUMEXPR_NUM_THREADS=$N
-cd ~/workspace/hbn-eeg-forecast
+cd ~/workspace/hbn-eeg-forecast/eeg_forecast
 echo "threads=$N  $(date)"
 conda run --no-capture-output -n eeg python -u -m src.task_baselines --config configs/task.yaml "$@"
 echo "done $(date)"

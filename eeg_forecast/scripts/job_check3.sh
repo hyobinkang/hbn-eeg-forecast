@@ -6,7 +6,7 @@
 # 사용: jobsubmit -p 4000ada -c 3 -m 20G -G 1 -t 0-02:00:00 bash scripts/job_check3.sh
 N=${SLURM_CPUS_PER_TASK:-3}
 export OMP_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N MKL_NUM_THREADS=$N NUMEXPR_NUM_THREADS=$N
-cd ~/workspace/hbn-eeg-forecast
+cd ~/workspace/hbn-eeg-forecast/eeg_forecast
 PY="conda run --no-capture-output -n eeg python -u"
 base() { echo "== $1 ($(date +%H:%M:%S))"; $PY -m src.task_baselines --config configs/task.yaml --no-var --out "runs_task/chk3/$1" "${@:2}" | tail -1; }
 

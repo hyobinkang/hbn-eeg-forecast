@@ -7,7 +7,7 @@
 #   4) 잡음 있는 휴지기 기록을 뺀 학습 데이터로 두 신경망을 새로 학습 (…-clean 이름으로 저장, 기존 결과는 보존)
 N=${SLURM_CPUS_PER_TASK:-3}
 export OMP_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N MKL_NUM_THREADS=$N NUMEXPR_NUM_THREADS=$N
-cd ~/workspace/hbn-eeg-forecast
+cd ~/workspace/hbn-eeg-forecast/eeg_forecast
 PY="conda run --no-capture-output -n eeg python -u"
 step() { echo; echo "##### $1 ($(date +%H:%M:%S))"; }
 rm -f data_lists/rest_exclude.txt          # 2단계는 기존 학습 데이터(저장된 창 모음) 그대로 사용

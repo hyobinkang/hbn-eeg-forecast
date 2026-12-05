@@ -6,7 +6,7 @@
 #       bash scripts/job_task_train.sh --mode plain                      # 비교용: 40 ms만 보는 신경망
 N=${SLURM_CPUS_PER_TASK:-3}
 export OMP_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N MKL_NUM_THREADS=$N NUMEXPR_NUM_THREADS=$N
-cd ~/workspace/hbn-eeg-forecast
+cd ~/workspace/hbn-eeg-forecast/eeg_forecast
 echo "start $(date)"
 conda run --no-capture-output -n eeg python -u -m src.task_train --config configs/task.yaml "$@"
 echo "done $(date)"

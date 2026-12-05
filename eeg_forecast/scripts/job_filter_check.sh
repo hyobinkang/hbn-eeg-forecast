@@ -6,7 +6,7 @@
 # 사용: jobsubmit -p 4000ada -c 3 -m 20G -G 1 -t 0-02:00:00 bash scripts/job_filter_check.sh
 N=${SLURM_CPUS_PER_TASK:-3}
 export OMP_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N MKL_NUM_THREADS=$N NUMEXPR_NUM_THREADS=$N
-cd ~/workspace/hbn-eeg-forecast
+cd ~/workspace/hbn-eeg-forecast/eeg_forecast
 PY="conda run --no-capture-output -n eeg python -u"
 run() {   # 이름, 필터 방식, 고역통과 경계
   echo "===== $1 : 에포크 추출 ($(date +%H:%M:%S))"

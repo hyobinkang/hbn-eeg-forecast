@@ -60,6 +60,8 @@ def main():
                     print(f"  휴지기 {i + 1}/{len(subs)}", flush=True)
         out = Path("data_lists")
         out.mkdir(exist_ok=True)
+        nan = sorted(s_ for s_, v_ in res.items() if not np.isfinite(v_))      # 계산 불가(값이 깨진 기록)
+        res = {s_: v_ for s_, v_ in res.items() if np.isfinite(v_)}
         rows = sorted(res.items(), key=lambda kv: -kv[1])
         with open(out / f"{kind}_20hz.csv", "w", newline="") as fh:
             wr = csv.writer(fh); wr.writerow(["subject", "ratio_20hz"]); wr.writerows((s, round(v, 2)) for s, v in rows)
@@ -72,6 +74,8 @@ def main():
         name = "과제" if kind == "task" else "휴지기"
         print(f"[{name}] {len(v)}명  중앙값 {np.median(v):.2f}배   2배 초과 {int((v > 2).sum())}명, {args.thr:g}배 초과 {len(bad)}명, 10배 초과 {int((v > 10).sum())}명")
         print("  상위 8명:", ", ".join(f"{s[4:]} {x:.1f}" for s, x in rows[:8]))
+        if nan:
+            print(f"  계산 불가 {len(nan)}명 (신호에 NaN/inf): {', '.join(x[4:] for x in nan[:10])}")
         print(f"  → data_lists/{kind}_20hz.csv, data_lists/{kind}_exclude.txt ({len(bad)}명)", flush=True)
 
 
