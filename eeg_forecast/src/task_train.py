@@ -248,9 +248,13 @@ def test_on_task(model, cfg, subjects, L, H, order, fit_sec, reject_z, ch_names,
         ctx = torch.from_numpy(x[:, t_on:t_on + L]).to(device)
         y = x[:, t_on + L:t_on + L + H]
         c = torch.from_numpy(ar.A).to(device)[None].expand(len(x), -1, -1)
-        preds = {"model": model(ctx, c).float().cpu().numpy(),
-                 "ar": ar_rollout(ctx, c, H).cpu().numpy(),
-                 "erp_loo": (y.sum(0, keepdims=True) - y) / max(len(y) - 1, 1)}
+        def loo(e):          # 같은 사람의 "다른" 에포크들 평균 (자기 자신 제외)
+            return (e.sum(0, keepdims=True) - e) / max(len(e) - 1, 1)
+        m = model(ctx, c).float().cpu().numpy()
+        a = ar_rollout(ctx, c, H).cpu().numpy()
+        # *_erp: 예측 + 그 사람의 다른 에포크들에서 구한 평균 오차(= 예측이 놓친 자극 고정 반응).
+        #        구조 결합의 대조군: 구조 없이 "그 사람의 평균 반응"만 더했을 때의 점수.
+        preds = {"model": m, "ar": a, "erp_loo": loo(y), "model_erp": m + loo(y - m), "ar_erp": a + loo(y - a)}
         row = {"subject": sub, "n_epochs": len(x)}
         for k, p in preds.items():
             sc = scores(p, y)
@@ -409,7 +413,7 @@ def main():
             "train_data": args.train_data, "init": args.init, "train_subjects": n_tr_subs,
             "train_windows": n_train, "val_mse": best, "val_ar_mse": va_ar,
             "excluded_test": sorted(ex_task & set(split["test"])), "methods": {}}
-    for k in ("model", "ar", "erp_loo"):
+    for k in ("model", "ar", "erp_loo", "model_erp", "ar_erp"):
         r2 = np.array([r[f"{k}_r2"] for r in rows])
         steps = np.array([r[f"{k}_steps"] for r in rows]).mean(0)
         summ["methods"][k] = {"r2_mean": float(r2.mean()), "r2_std": float(r2.std()), "r2_median": float(np.median(r2)),
@@ -419,16 +423,17 @@ def main():
                               "frac_subjects_model_better": float((diff > 0).mean())}
     (run / "metrics.json").write_text(json.dumps(summ, indent=1, ensure_ascii=False))
     with open(run / "per_subject.csv", "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=["subject", "n_epochs", "model_r2", "ar_r2", "erp_loo_r2"], extrasaction="ignore")
+        w = csv.DictWriter(fh, fieldnames=["subject", "n_epochs", "model_r2", "ar_r2", "erp_loo_r2", "model_erp_r2", "ar_erp_r2"], extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
 
-    label = {"model": f"신경망({args.mode})", "ar": f"AR({args.order}) {int(args.fit_sec)}초", "erp_loo": "ERP 평균"}
+    label = {"model": f"신경망({args.mode})", "ar": f"AR({args.order}) {int(args.fit_sec)}초", "erp_loo": "ERP 평균",
+             "model_erp": "신경망 + 평균 반응", "ar_erp": "AR + 평균 반응"}
     idx = [0, 4, 14, 24, 39, 54, 74]
     t_ms = [int(args.context_ms + (i + 1) * 1000 / sf) for i in idx]
     print(f"\n[test, 과제 에포크] {len(rows)}명, 입력 {args.context_ms:.0f}ms → 예측 {args.horizon_ms:.0f}ms")
     print(f"{'':20s}{'R² mean':>9}{'±sd':>8}{'median':>9}   시점별 R² (자극 후 {t_ms} ms)")
-    for k in ("model", "ar", "erp_loo"):
+    for k in ("model", "ar", "erp_loo", "model_erp", "ar_erp"):
         m = summ["methods"][k]
         print(f"{label[k]:20s}{m['r2_mean']:>9.3f}{m['r2_std']:>8.3f}{m['r2_median']:>9.3f}   "
               f"{[round(m['r2_per_step_mean'][i], 3) for i in idx]}")
